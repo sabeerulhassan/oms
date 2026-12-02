@@ -5,8 +5,13 @@ import { normalizePhone } from "../utils/phone";
 import { generateLoyaltyCode, generateOrderNumber } from "../utils/codeGenerator";
 import { runDeliveryTrigger } from "../services/deliveryTrigger";
 import { calculateAddressSimilarity } from "../utils/addressSimilarity";
-
-const FLAT_DELIVERY_FEE = 200;
+import {
+  FLAT_DELIVERY_FEE,
+  LoyaltyPick,
+  redeemLoyaltyCode,
+  releaseLoyaltyCode,
+  resolveLoyaltyCandidate,
+} from "../utils/loyalty";
 
 // POST /orders
 export const createOrder = async (req: Request, res: Response) => {
@@ -14,7 +19,7 @@ export const createOrder = async (req: Request, res: Response) => {
   try {
     await client.query("BEGIN");
 
-    const { notes, discount_code, apply_first_time, kilo, gram, pcs, status, cart } = req.body;
+    const { notes, discount_code, apply_first_time, apply_loyalty, kilo, gram, pcs, status, cart } = req.body;
     const customer_phone = normalizePhone(req.body.customer_phone);
     const client_submitted_total = Number(req.body.total_amount);
 
@@ -88,9 +93,9 @@ export const createOrder = async (req: Request, res: Response) => {
       [customer_phone]
     );
 
-    const isNewCustomerForDiscount = customerCheck.rows.length === 0;
+    const isNewCustomerRecord = customerCheck.rows.length === 0;
 
-    if (isNewCustomerForDiscount) {
+    if (isNewCustomerRecord) {
       const { customer_name, customer_address, customer_city } = req.body;
       if (!customer_name) {
         throw new Error("Customer name is required for registration.");
@@ -105,6 +110,13 @@ export const createOrder = async (req: Request, res: Response) => {
       );
     }
     const placingCustomer = customerCheck.rows[0];
+
+    // First-time buyer = no previous non-cancelled orders (so pre-registered customers still qualify)
+    const priorOrdersRes = await client.query(
+      `SELECT 1 FROM orders WHERE customer_phone = $1 AND status <> 'cancelled' LIMIT 1`,
+      [customer_phone]
+    );
+    const isNewCustomerForDiscount = priorOrdersRes.rows.length === 0;
 
     // 2. Generate Order Number
     let order_number = "";
@@ -159,55 +171,65 @@ export const createOrder = async (req: Request, res: Response) => {
       }
     }
 
-    // 5. Manual Discount Code
-    if (discount_amount === 0 && discount_code) {
-      if (discount_code.startsWith("KRK-")) {
-        const codeRes = await client.query(
-          `SELECT * FROM loyalty_codes WHERE code = $1 FOR UPDATE`,
-          [discount_code]
-        );
-        const loyaltyRecord = codeRes.rows[0];
+    // 5. Manual referral (friend's phone number) - unchanged behaviour
+    const manualCode = typeof discount_code === "string" ? discount_code.trim() : "";
+    const manualIsLoyalty = manualCode.toUpperCase().startsWith("KRK-");
 
-        if (!loyaltyRecord) throw new Error("Invalid discount code");
-        if (loyaltyRecord.used_at) throw new Error("Code has already been used");
-        if (new Date(loyaltyRecord.expires_at) < new Date()) throw new Error("Code is expired");
-        if (loyaltyRecord.customer_phone !== customer_phone) throw new Error("Code does not belong to this customer");
+    if (discount_amount === 0 && manualCode && !manualIsLoyalty) {
+      referrerPhone = normalizePhone(manualCode);
+      if (referrerPhone === customer_phone) throw new Error("Cannot refer yourself");
 
-        discount_amount = loyaltyRecord.discount_amount;
-        final_discount_code = discount_code;
-      } else {
-        referrerPhone = normalizePhone(discount_code);
-        if (referrerPhone === customer_phone) throw new Error("Cannot refer yourself");
+      const referrerRes = await client.query(`SELECT name FROM customers WHERE phone = $1`, [referrerPhone]);
+      if (referrerRes.rows.length === 0) throw new Error("Referrer phone is not a registered customer");
 
-        const referrerRes = await client.query(`SELECT name FROM customers WHERE phone = $1`, [referrerPhone]);
-        if (referrerRes.rows.length === 0) throw new Error("Referrer phone is not a registered customer");
+      const previousOrders = await client.query(
+        `SELECT 1 FROM orders WHERE customer_phone = $1 AND status = 'delivered' LIMIT 1`,
+        [customer_phone]
+      );
+      if (previousOrders.rows.length > 0) throw new Error("Referrals only apply to new customers' first delivered order");
 
-        const previousOrders = await client.query(
-          `SELECT 1 FROM orders WHERE customer_phone = $1 AND status = 'delivered' LIMIT 1`,
-          [customer_phone]
-        );
-        if (previousOrders.rows.length > 0) throw new Error("Referrals only apply to new customers' first delivered order");
+      const existingReferral = await client.query(
+        `SELECT 1 FROM referrals WHERE referrer_phone = $1 AND referee_phone = $2 LIMIT 1`,
+        [referrerPhone, customer_phone]
+      );
+      if (existingReferral.rows.length > 0) throw new Error("Referral relationship already exists");
 
-        const existingReferral = await client.query(
-          `SELECT 1 FROM referrals WHERE referrer_phone = $1 AND referee_phone = $2 LIMIT 1`,
-          [referrerPhone, customer_phone]
-        );
-        if (existingReferral.rows.length > 0) throw new Error("Referral relationship already exists");
+      isReferral = true;
+      discount_amount = 75;
+      final_discount_code = manualCode;
+    }
 
-        isReferral = true;
-        discount_amount = 75;
-        final_discount_code = discount_code;
-      }
+    // 6. Loyalty code: a typed KRK- code (anyone may use a shared code), otherwise auto-apply
+    //    the customer's own best valid code. Discounts never stack: the single best one wins,
+    //    and a loyalty code that loses stays unused.
+    let loyaltyPick: LoyaltyPick | null = null;
+    if (manualIsLoyalty) {
+      loyaltyPick = await resolveLoyaltyCandidate(client, { phone: customer_phone, manualCode, forUpdate: true });
+    } else if (!manualCode && apply_loyalty !== false) {
+      loyaltyPick = await resolveLoyaltyCandidate(client, { phone: customer_phone, forUpdate: true });
+    }
+
+    let redeemedLoyalty: LoyaltyPick | null = null;
+    if (loyaltyPick && loyaltyPick.amount > discount_amount) {
+      redeemedLoyalty = loyaltyPick;
+      discount_amount = loyaltyPick.amount;
+      final_discount_code = loyaltyPick.row.code;
+      isReferral = false;
+      referrerPhone = "";
     }
 
     // --- PRICE TAMPERING PREVENTION ---
-    const secure_final_amount = isAdmin 
-      ? client_submitted_total 
+    const secure_final_amount = isAdmin
+      ? Math.max(0, client_submitted_total - discount_amount)
       : Math.max(0, secure_subtotal - discount_amount) + FLAT_DELIVERY_FEE;
 
     if (!isAdmin && client_submitted_total !== secure_final_amount) {
       throw new Error("Price mismatch detected. Your cart pricing may be outdated or manipulated. Please refresh the page.");
     }
+
+    const insert_total_amount = isAdmin
+      ? client_submitted_total
+      : (secure_subtotal + FLAT_DELIVERY_FEE);
 
     // 6. Create Order
     const orderRes = await client.query(
@@ -217,7 +239,7 @@ export const createOrder = async (req: Request, res: Response) => {
       [
         customer_phone, 
         secure_summary, 
-        (secure_subtotal + FLAT_DELIVERY_FEE), 
+        insert_total_amount, 
         final_discount_code, 
         discount_amount, 
         secure_final_amount, 
@@ -239,11 +261,8 @@ export const createOrder = async (req: Request, res: Response) => {
          WHERE id = $2`,
         [newOrder.id, referralCreditId]
       );
-    } else if (final_discount_code && final_discount_code.startsWith("KRK-")) {
-      await client.query(
-        `UPDATE loyalty_codes SET used_at = now(), used_on_order_id = $1 WHERE code = $2`,
-        [newOrder.id, final_discount_code]
-      );
+    } else if (redeemedLoyalty) {
+      await redeemLoyaltyCode(client, redeemedLoyalty.row, newOrder.id, customer_phone);
     } else if (isReferral) {
       await client.query(
         `INSERT INTO referrals (referrer_phone, referee_phone, status, referrer_discount, referee_discount)
@@ -293,7 +312,13 @@ export const getOrders = async (req: Request, res: Response) => {
     const whereString = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
 
     const dataQuery = `
-      SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city 
+      SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city,
+        CASE WHEN o.status = 'cancelled' THEN NULL ELSE (
+          SELECT count(*)::int FROM orders o2
+          WHERE o2.customer_phone = o.customer_phone
+            AND o2.status <> 'cancelled'
+            AND (o2.created_at, o2.id) <= (o.created_at, o.id)
+        ) END AS customer_order_seq
       FROM orders o
       LEFT JOIN customers c ON o.customer_phone = c.phone
       ${whereString} 
@@ -336,7 +361,7 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     const order = orderRes.rows[0];
 
     const nextStatus = status || order.status;
-    const nextTracking = tracking_number !== undefined ? tracking_number : order.tracking_number;
+    let nextTracking = tracking_number !== undefined ? tracking_number : order.tracking_number;
 
     if (order.status === nextStatus && order.tracking_number === nextTracking) {
       await client.query("ROLLBACK");
@@ -361,11 +386,14 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     } else if (nextStatus === "delivered" && order.status !== "delivered") {
       await runDeliveryTrigger(client, orderId as string);
     } else if (nextStatus === "cancelled" && order.status !== "cancelled") {
+      // Give a redeemed loyalty code back (and re-queue its upcoming reminders)
       if (order.discount_code && order.discount_code.startsWith("KRK-")) {
-        await client.query(
-          `UPDATE loyalty_codes SET used_at = NULL, used_on_order_id = NULL WHERE used_on_order_id = $1`,
-          [orderId]
-        );
+        await releaseLoyaltyCode(client, orderId as string);
+      }
+      // Waybill printed but never dispatched: return the tracking number to the pool
+      if (order.status === "waybill_printed") {
+        await client.query(`UPDATE tracking_pool SET used_on_order_id = NULL WHERE used_on_order_id = $1`, [orderId]);
+        nextTracking = null;
       }
     } 
 
@@ -391,7 +419,7 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
 // POST /orders/validate-discount
 export const validateDiscount = async (req: Request, res: Response) => {
   try {
-    const { customer_phone: rawCustomerPhone, discount_code, apply_first_time, customer_address, cart, total_amount } = req.body;
+    const { customer_phone: rawCustomerPhone, discount_code, apply_first_time, apply_loyalty, customer_address, cart, total_amount } = req.body;
 
     if (!rawCustomerPhone) {
       return res.status(400).json({ message: "Customer phone is required for verification." });
@@ -425,6 +453,14 @@ export const validateDiscount = async (req: Request, res: Response) => {
       secure_subtotal = cartTotal;
     }
 
+    const manualCode = typeof discount_code === "string" ? discount_code.trim() : "";
+    const manualIsLoyalty = manualCode.toUpperCase().startsWith("KRK-");
+
+    // --- Existing automatic discounts (referral credit / first-time buyer) ---------------
+    // `chain` is what the order would get without loyalty; `fraud` is the first-time block.
+    let chain: any = null;
+    let fraud: any = null;
+
     const creditRes = await query(
       `SELECT count(*) FROM referrals 
        WHERE referrer_phone = $1 
@@ -435,149 +471,178 @@ export const validateDiscount = async (req: Request, res: Response) => {
     
     const creditCount = parseInt(creditRes.rows[0].count);
     if (creditCount > 0) {
-      return res.json({
+      chain = {
         valid: true,
         type: "referral_credit",
         discount_amount: 150,
         message: `Referral Credit applied! Rs 150 has been automatically deducted from this customer's order.`,
-      });
-    }
+      };
+    } else {
+      // First-time buyer = no previous non-cancelled orders (matches createOrder)
+      const priorOrdersRes = await query(
+        `SELECT 1 FROM orders WHERE customer_phone = $1 AND status <> 'cancelled' LIMIT 1`,
+        [customerPhone]
+      );
+      const isNewCustomerForDiscount = priorOrdersRes.rows.length === 0;
 
-    const customerExistsRes = await query(
-      `SELECT 1 FROM customers WHERE phone = $1`,
-      [customerPhone]
-    );
-    const isNewCustomerForDiscount = customerExistsRes.rows.length === 0;
-
-    if (isNewCustomerForDiscount && apply_first_time !== false) {
-      if (customer_address) {
-        const existingAddressesRes = await query(
-          `SELECT DISTINCT c.phone, c.name, c.address FROM customers c
-           INNER JOIN orders o ON o.customer_phone = c.phone
-           WHERE c.phone != $1 AND o.status = 'delivered' AND c.address IS NOT NULL`,
-          [customerPhone]
-        );
+      if (isNewCustomerForDiscount && apply_first_time !== false) {
+        // Use the address from the request, else the one saved on the customer (same source createOrder uses)
+        let addressForCheck: string | null = customer_address || null;
+        if (!addressForCheck) {
+          const savedRes = await query(`SELECT address FROM customers WHERE phone = $1`, [customerPhone]);
+          addressForCheck = savedRes.rows[0]?.address || null;
+        }
 
         let fraudDetected = false;
-        for (const row of existingAddressesRes.rows) {
-          const score = calculateAddressSimilarity(customer_address, row.address);
-          if (score >= 0.6) {
-            fraudDetected = true;
-            break;
+        if (addressForCheck) {
+          const existingAddressesRes = await query(
+            `SELECT DISTINCT c.phone, c.name, c.address FROM customers c
+             INNER JOIN orders o ON o.customer_phone = c.phone
+             WHERE c.phone != $1 AND o.status = 'delivered' AND c.address IS NOT NULL`,
+            [customerPhone]
+          );
+
+          for (const row of existingAddressesRes.rows) {
+            const score = calculateAddressSimilarity(addressForCheck, row.address);
+            if (score >= 0.6) {
+              fraudDetected = true;
+              break;
+            }
           }
         }
 
         if (fraudDetected) {
-          return res.json({
+          fraud = {
             valid: false,
             type: "fraud_flagged",
             message: `First-time discount suspended: Delivery address highly matches an existing registered customer.`
-          });
+          };
+        } else {
+          const calculated12Percent = secure_subtotal ? Math.round(secure_subtotal * 0.12) : 0;
+          chain = {
+            valid: true,
+            type: "first_time_discount",
+            discount_amount: calculated12Percent,
+            message: `First-Time Buyer discount applicable! You qualify for a 12% auto-deduction (Saved Rs. ${calculated12Percent})`,
+          };
         }
       }
-
-      const calculated12Percent = secure_subtotal ? Math.round(secure_subtotal * 0.12) : 0;
-      return res.json({
-        valid: true,
-        type: "first_time_discount",
-        discount_amount: calculated12Percent,
-        message: `First-Time Buyer discount applicable! You qualify for a 12% auto-deduction (Saved Rs. ${calculated12Percent})`,
-      });
     }
 
-    if (!discount_code) {
-      return res.json({ valid: false, message: "No auto-credits available." });
+    // --- Loyalty: typed KRK- code (shareable) or the customer's own best code (auto) ------
+    let loyaltyPick: LoyaltyPick | null = null;
+    try {
+      if (manualIsLoyalty) {
+        loyaltyPick = await resolveLoyaltyCandidate({ query }, { phone: customerPhone, manualCode });
+      } else if (!manualCode && apply_loyalty !== false) {
+        loyaltyPick = await resolveLoyaltyCandidate({ query }, { phone: customerPhone });
+      }
+    } catch (err: any) {
+      return res.status(400).json({ message: err.message });
     }
 
-    if (discount_code.startsWith("KRK-")) {
-      const codeRes = await query(`SELECT * FROM loyalty_codes WHERE code = $1`, [discount_code]);
-      const loyaltyRecord = codeRes.rows[0];
-
-      if (!loyaltyRecord) {
-        return res.status(400).json({ message: "Invalid discount code. This code does not exist in our database." });
-      }
-      if (loyaltyRecord.customer_phone !== customerPhone) {
-        return res.status(400).json({ message: "This loyalty code belongs to a different customer profile." });
-      }
-      if (loyaltyRecord.used_at) {
-        return res.status(400).json({ message: "This loyalty code has already been redeemed on a prior order." });
-      }
-      if (new Date(loyaltyRecord.expires_at) < new Date()) {
-        return res.status(400).json({ message: "This loyalty code has expired and is no longer valid." });
-      }
-
+    if (loyaltyPick && loyaltyPick.amount > (chain ? chain.discount_amount : 0)) {
       return res.json({
         valid: true,
         type: "loyalty",
-        discount_amount: loyaltyRecord.discount_amount,
-        message: "Loyalty code applied successfully!",
-      });
-    } else {
-      let referrerPhone;
-      try {
-        referrerPhone = normalizePhone(discount_code);
-      } catch (err: any) {
-        return res.status(400).json({ message: `Referrer Phone Error: ${err.message}` });
-      }
-
-      if (referrerPhone === customerPhone) {
-        return res.status(400).json({ message: "A customer cannot refer themselves." });
-      }
-
-      const referrerRes = await query(`SELECT name, address FROM customers WHERE phone = $1`, [referrerPhone]);
-      if (referrerRes.rows.length === 0) {
-        return res.status(404).json({ message: "The provided referrer number is not registered as a customer." });
-      }
-
-      const previousOrders = await query(
-        `SELECT 1 FROM orders WHERE customer_phone = $1 AND status = 'delivered' LIMIT 1`,
-        [customerPhone]
-      );
-      if (previousOrders.rows.length > 0) {
-        return res.status(400).json({ message: "Referral discounts are restricted to a new customer's first delivered order." });
-      }
-
-      const existingReferral = await query(
-        `SELECT 1 FROM referrals WHERE referrer_phone = $1 AND referee_phone = $2 LIMIT 1`,
-        [referrerPhone, customerPhone]
-      );
-      if (existingReferral.rows.length > 0) {
-        return res.status(400).json({ message: "This referral connection has already been recorded or is pending." });
-      }
-
-      return res.json({
-        valid: true,
-        type: "referral",
-        discount_amount: 75,
-        message: `Referral applied! Rs 75 off for the new customer.`,
-        referrer_address: referrerRes.rows[0].address || null
+        discount_amount: loyaltyPick.amount,
+        auto_applied: loyaltyPick.auto,
+        loyalty_code: loyaltyPick.row.code,
+        message: loyaltyPick.auto
+          ? `Loyalty discount applied automatically! Code ${loyaltyPick.row.code} - Rs ${loyaltyPick.amount} off.`
+          : "Loyalty code applied successfully!",
       });
     }
+
+    // Loyalty code was valid but a better discount already applies: it will stay unused.
+    if (chain) {
+      if (manualIsLoyalty && loyaltyPick) {
+        return res.json({
+          ...chain,
+          message: `${chain.message} Code ${loyaltyPick.row.code} (Rs ${loyaltyPick.amount}) is worth less than this discount, so it was not used and stays valid.`,
+        });
+      }
+      return res.json(chain);
+    }
+
+    if (fraud) return res.json(fraud);
+
+    if (!manualCode) {
+      return res.json({ valid: false, message: "No auto-credits available." });
+    }
+
+    if (manualIsLoyalty) {
+      // Unreachable in practice (a valid code always has amount > 0 here) - kept as a safe default.
+      return res.json({ valid: false, message: "This loyalty code cannot be applied to this order." });
+    }
+
+    // --- Referral by a friend's phone number (unchanged) -----------------------------------
+    let referrerPhone;
+    try {
+      referrerPhone = normalizePhone(manualCode);
+    } catch (err: any) {
+      return res.status(400).json({ message: `Referrer Phone Error: ${err.message}` });
+    }
+
+    if (referrerPhone === customerPhone) {
+      return res.status(400).json({ message: "A customer cannot refer themselves." });
+    }
+
+    const referrerRes = await query(`SELECT name, address FROM customers WHERE phone = $1`, [referrerPhone]);
+    if (referrerRes.rows.length === 0) {
+      return res.status(404).json({ message: "The provided referrer number is not registered as a customer." });
+    }
+
+    const previousOrders = await query(
+      `SELECT 1 FROM orders WHERE customer_phone = $1 AND status = 'delivered' LIMIT 1`,
+      [customerPhone]
+    );
+    if (previousOrders.rows.length > 0) {
+      return res.status(400).json({ message: "Referral discounts are restricted to a new customer's first delivered order." });
+    }
+
+    const existingReferral = await query(
+      `SELECT 1 FROM referrals WHERE referrer_phone = $1 AND referee_phone = $2 LIMIT 1`,
+      [referrerPhone, customerPhone]
+    );
+    if (existingReferral.rows.length > 0) {
+      return res.status(400).json({ message: "This referral connection has already been recorded or is pending." });
+    }
+
+    return res.json({
+      valid: true,
+      type: "referral",
+      discount_amount: 75,
+      message: `Referral applied! Rs 75 off for the new customer.`,
+      referrer_address: referrerRes.rows[0].address || null
+    });
   } catch (error: any) {
     console.error("Validation system failure:", error);
     return res.status(500).json({ message: `Internal server error during validation: ${error.message}` });
   }
 };
 
-// POST /orders/bulk-dispatch
-export const bulkDispatchOrders = async (req: Request, res: Response) => {
+// POST /orders/bulk-waybill
+// Step 1 of shipping: assigns a tracking number to each CONFIRMED order and moves it to
+// 'waybill_printed'. No customer message is queued yet - that happens on dispatch.
+export const bulkWaybillOrders = async (req: Request, res: Response) => {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
 
     const { order_ids } = req.body;
     if (!Array.isArray(order_ids) || order_ids.length === 0) {
-      throw new Error("No orders selected for dispatch.");
+      throw new Error("No orders selected for waybill printing.");
     }
 
     const requestedCount = order_ids.length;
 
     const ordersRes = await client.query(
-      `SELECT o.id, o.customer_phone, o.order_number, c.name as customer_name 
+      `SELECT o.id 
        FROM orders o
-       LEFT JOIN customers c ON o.customer_phone = c.phone
        WHERE o.id = ANY($1) AND o.status = 'confirmed' 
-       FOR UPDATE OF o`, // <-- ADDED 'OF o' HERE
+       ORDER BY o.created_at ASC
+       FOR UPDATE OF o`,
       [order_ids]
     );
 
@@ -605,7 +670,7 @@ export const bulkDispatchOrders = async (req: Request, res: Response) => {
       const assignedTracking = availableTrackingNumbers[i];
 
       await client.query(
-        `UPDATE orders SET status = 'dispatched', tracking_number = $1 WHERE id = $2`,
+        `UPDATE orders SET status = 'waybill_printed', tracking_number = $1 WHERE id = $2`,
         [assignedTracking, order.id]
       );
 
@@ -613,8 +678,63 @@ export const bulkDispatchOrders = async (req: Request, res: Response) => {
         `UPDATE tracking_pool SET used_on_order_id = $1 WHERE tracking_number = $2`,
         [order.id, assignedTracking]
       );
+    }
 
-      const dispatchMsg = `Hi ${order.customer_name || "Customer"}! Your Kurkees order ${order.order_number} has been dispatched. Tracking No: ${assignedTracking}.`;
+    const finalDataRes = await client.query(
+      `SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city 
+       FROM orders o
+       LEFT JOIN customers c ON o.customer_phone = c.phone
+       WHERE o.id = ANY($1)
+       ORDER BY o.created_at ASC`,
+      [order_ids]
+    );
+
+    await client.query("COMMIT");
+    return res.status(200).json(finalDataRes.rows);
+
+  } catch (error: any) {
+    await client.query("ROLLBACK");
+    console.error("Bulk waybill error:", error);
+    return res.status(400).json({ message: error.message || "Failed to print waybills" });
+  } finally {
+    client.release();
+  }
+};
+
+// POST /orders/bulk-mark-dispatched
+// Step 2 of shipping: WAYBILL_PRINTED orders handed to the courier -> 'dispatched',
+// and the customer's "dispatched + tracking no." message is queued.
+export const bulkMarkDispatched = async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const { order_ids } = req.body;
+    if (!Array.isArray(order_ids) || order_ids.length === 0) {
+      throw new Error("No orders selected to mark as dispatched.");
+    }
+
+    const ordersRes = await client.query(
+      `SELECT o.id, o.customer_phone, o.order_number, o.tracking_number, c.name as customer_name 
+       FROM orders o
+       LEFT JOIN customers c ON o.customer_phone = c.phone
+       WHERE o.id = ANY($1) AND o.status = 'waybill_printed' 
+       FOR UPDATE OF o`,
+      [order_ids]
+    );
+
+    if (ordersRes.rows.length !== order_ids.length) {
+      throw new Error("One or more selected orders are not in 'waybill_printed' status or do not exist. Please refresh the page.");
+    }
+
+    for (const order of ordersRes.rows) {
+      if (!order.tracking_number) {
+        throw new Error(`Order ${order.order_number} has no tracking number.`);
+      }
+
+      await client.query(`UPDATE orders SET status = 'dispatched' WHERE id = $1`, [order.id]);
+
+      const dispatchMsg = `Hi ${order.customer_name || "Customer"}! Your Kurkees order ${order.order_number} has been dispatched. Tracking No: ${order.tracking_number}.`;
       await client.query(
         `INSERT INTO message_queue (to_phone, to_name, message_text, type, reference_id, send_by)
          VALUES ($1, $2, $3, 'order_dispatched', $4, now())`,
@@ -635,8 +755,8 @@ export const bulkDispatchOrders = async (req: Request, res: Response) => {
 
   } catch (error: any) {
     await client.query("ROLLBACK");
-    console.error("Bulk dispatch error:", error);
-    return res.status(400).json({ message: error.message || "Failed to bulk dispatch orders" });
+    console.error("Bulk mark-dispatched error:", error);
+    return res.status(400).json({ message: error.message || "Failed to mark orders as dispatched" });
   } finally {
     client.release();
   }
