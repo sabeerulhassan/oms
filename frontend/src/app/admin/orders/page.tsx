@@ -6,7 +6,8 @@ import Link from "next/link";
 import * as XLSX from "xlsx";
 import { fetchWithAuth } from "@/lib/api";
 import { formatToColomboTime } from "../../../utils/timezone";
-import { Search, Loader2, Upload, Send, Package } from "lucide-react";
+import { ordinal } from "../../../utils/format";
+import { Search, Loader2, Upload, Send, Package, Printer, Download } from "lucide-react";
 
 type Order = {
   id: string;
@@ -17,7 +18,7 @@ type Order = {
   discount_code: string | null;
   discount_amount: number;
   final_amount: number;
-  status: "pending" | "confirmed" | "dispatched" | "delivered" | "cancelled";
+  status: "pending" | "confirmed" | "waybill_printed" | "dispatched" | "delivered" | "cancelled";
   notes: string | null;
   created_at: string;
   delivered_at: string | null;
@@ -33,12 +34,14 @@ type Order = {
   customer_name?: string;
   customer_address?: string;
   customer_city?: string;
+  customer_order_seq?: number | null;
 };
 
 const STATUS_TABS = [
   { label: "All", value: "" },
   { label: "Pending", value: "pending" },
   { label: "Confirmed", value: "confirmed" },
+  { label: "Waybill Printed", value: "waybill_printed" },
   { label: "Dispatched", value: "dispatched" },
   { label: "Delivered", value: "delivered" },
   { label: "Cancelled", value: "cancelled" },
@@ -49,11 +52,12 @@ export default function OrdersPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState(1);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
-  const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
+  // Selected orders keyed by id (we keep the whole order so selections survive paging and status checks)
+  const [selectedOrders, setSelectedOrders] = useState<Record<string, Order>>({});
   
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [processingPool, setProcessingPool] = useState(false);
-  const [isDispatching, setIsDispatching] = useState(false);
+  const [isWorking, setIsWorking] = useState(false);
 
   const queryParams = new URLSearchParams({
     page: page.toString(),
@@ -73,27 +77,38 @@ export default function OrdersPage() {
     { refreshInterval: 10000 }
   );
 
-  // Filter visible orders that are strictly 'confirmed' to allow selection
-  const visibleConfirmedOrders = (data?.data || []).filter((o: Order) => o.status === "confirmed");
-  const visibleConfirmedIds = visibleConfirmedOrders.map((o: Order) => o.id);
-  const allVisibleSelected = visibleConfirmedIds.length > 0 && visibleConfirmedIds.every((id: string) => selectedOrderIds.includes(id));
+  // Orders that can be bulk-selected: 'confirmed' (print waybill) and 'waybill_printed' (mark dispatched)
+  const isSelectableStatus = (status: string) => status === "confirmed" || status === "waybill_printed";
+  const visibleSelectable: Order[] = (data?.data || []).filter((o: Order) => isSelectableStatus(o.status));
+  const allVisibleSelected = visibleSelectable.length > 0 && visibleSelectable.every((o) => !!selectedOrders[o.id]);
+
+  const selectedList = Object.values(selectedOrders);
+  const selectedConfirmed = selectedList.filter((o) => o.status === "confirmed");
+  const selectedPrinted = selectedList.filter((o) => o.status === "waybill_printed");
 
   const handleSelectAll = () => {
-    if (allVisibleSelected) {
-      setSelectedOrderIds(prev => prev.filter(id => !visibleConfirmedIds.includes(id)));
-    } else {
-      setSelectedOrderIds(prev => Array.from(new Set([...prev, ...visibleConfirmedIds])));
-    }
+    setSelectedOrders((prev) => {
+      const next = { ...prev };
+      if (allVisibleSelected) {
+        visibleSelectable.forEach((o) => delete next[o.id]);
+      } else {
+        visibleSelectable.forEach((o) => { next[o.id] = o; });
+      }
+      return next;
+    });
   };
 
-  const toggleOrderSelection = (id: string) => {
-    setSelectedOrderIds(prev => 
-      prev.includes(id) ? prev.filter(existing => existing !== id) : [...prev, id]
-    );
+  const toggleOrderSelection = (order: Order) => {
+    setSelectedOrders((prev) => {
+      const next = { ...prev };
+      if (next[order.id]) delete next[order.id];
+      else next[order.id] = order;
+      return next;
+    });
   };
 
   const handleStatusChange = async (orderId: string, nextStatus: string) => {
-    if (nextStatus === "delivered" && !confirm("Marking this order as Delivered will generate and queue customer loyalty codes. Continue?")) return;
+    if (nextStatus === "delivered" && !confirm("Marking this order as Delivered will generate the customer's loyalty discount code and queue their loyalty messages. Continue?")) return;
 
     setUpdatingId(orderId);
     try {
@@ -149,76 +164,100 @@ export default function OrdersPage() {
     }
   };
 
-  // STEP 2: DISPATCH AND GENERATE EXCEL
-  const handleBulkDispatch = async () => {
-    if (selectedOrderIds.length === 0) return;
+  // Builds the courier shipping sheet from orders that already have a tracking number
+  const downloadWaybillFile = (orders: Order[]) => {
+    const excelData: (string | number)[][] = [
+      [
+        "TrackingNumber", "Reference", "PackageDescription", "ReceiverName", 
+        "ReceiverAddress", "ReceiverCity", "ReceiverContactNo", "NoOfPcs", 
+        "Kilo", "Gram", "Amount", "Exchange", "Remark"
+      ]
+    ];
+
+    for (const order of orders) {
+      const cName = order.customer_name || order.customer?.name || "";
+      const cAddr = order.customer_address || order.customer?.address || "";
+      const cCity = order.customer_city || order.customer?.city || "";
+
+      excelData.push([
+        order.tracking_number || "",
+        order.order_number, 
+        order.summary || "",
+        cName,
+        cAddr,
+        cCity,
+        order.customer_phone,
+        order.pcs || 1,
+        order.kilo || 0,
+        order.gram || 500,
+        order.final_amount,
+        0, 
+        order.notes || ""
+      ]);
+    }
+
+    const outWorksheet = XLSX.utils.aoa_to_sheet(excelData);
+    outWorksheet['!cols'] = [
+      { wch: 15 }, { wch: 15 }, { wch: 30 }, { wch: 20 }, { wch: 40 }, 
+      { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, 
+      { wch: 10 }, { wch: 10 }, { wch: 25 }, 
+    ];
+    const workbookOut = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbookOut, outWorksheet, "Shipments");
+    XLSX.writeFile(workbookOut, `Completed_Shipping_Batch_${new Date().toISOString().split('T')[0]}.xlsx`);
+  };
+
+  const refreshOrders = () => {
+    setSelectedOrders({});
+    mutate(`/orders?${queryParams.toString()}`);
+    mutate("/tracking/stats");
+  };
+
+  // STEP 2: PRINT WAYBILLS - assigns tracking numbers, moves confirmed -> waybill_printed, downloads the sheet
+  const handleBulkWaybill = async () => {
+    if (selectedConfirmed.length === 0) return;
     
-    if (trackingStats?.available < selectedOrderIds.length) {
-      alert(`Not enough tracking numbers available! You need ${selectedOrderIds.length}, but only have ${trackingStats?.available}. Please upload more.`);
+    if (trackingStats?.available < selectedConfirmed.length) {
+      alert(`Not enough tracking numbers available! You need ${selectedConfirmed.length}, but only have ${trackingStats?.available}. Please upload more.`);
       return;
     }
 
-    if (!confirm(`Are you sure you want to dispatch ${selectedOrderIds.length} orders? Tracking numbers will be permanently assigned.`)) return;
+    if (!confirm(`Print waybills for ${selectedConfirmed.length} orders? Tracking numbers will be permanently assigned.`)) return;
 
-    setIsDispatching(true);
+    setIsWorking(true);
     try {
-      const dispatchedOrders: Order[] = await fetchWithAuth(`/orders/bulk-dispatch`, {
+      const printedOrders: Order[] = await fetchWithAuth(`/orders/bulk-waybill`, {
         method: "POST",
-        body: JSON.stringify({ order_ids: selectedOrderIds }),
+        body: JSON.stringify({ order_ids: selectedConfirmed.map((o) => o.id) }),
       });
 
-      // Build Excel array
-      const excelData: (string | number)[][] = [
-        [
-          "TrackingNumber", "Reference", "PackageDescription", "ReceiverName", 
-          "ReceiverAddress", "ReceiverCity", "ReceiverContactNo", "NoOfPcs", 
-          "Kilo", "Gram", "Amount", "Exchange", "Remark"
-        ]
-      ];
-
-      for (const order of dispatchedOrders) {
-        const cName = order.customer_name || order.customer?.name || "";
-        const cAddr = order.customer_address || order.customer?.address || "";
-        const cCity = order.customer_city || order.customer?.city || "";
-
-        excelData.push([
-          order.tracking_number,
-          order.order_number, 
-          order.summary || "",
-          cName,
-          cAddr,
-          cCity,
-          order.customer_phone,
-          order.pcs || 1,
-          order.kilo || 0,
-          order.gram || 500,
-          order.final_amount,
-          0, 
-          order.notes || ""
-        ]);
-      }
-
-      // Generate XLSX
-      const outWorksheet = XLSX.utils.aoa_to_sheet(excelData);
-      outWorksheet['!cols'] = [
-        { wch: 15 }, { wch: 15 }, { wch: 30 }, { wch: 20 }, { wch: 40 }, 
-        { wch: 15 }, { wch: 15 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, 
-        { wch: 10 }, { wch: 10 }, { wch: 25 }, 
-      ];
-      const workbookOut = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(workbookOut, outWorksheet, "Shipments");
-      XLSX.writeFile(workbookOut, `Completed_Shipping_Batch_${new Date().toISOString().split('T')[0]}.xlsx`);
-
-      // Cleanup & Refresh UI
-      setSelectedOrderIds([]);
-      mutate(`/orders?${queryParams.toString()}`);
-      mutate("/tracking/stats");
-      alert("Orders successfully dispatched and shipping file downloaded.");
-
+      downloadWaybillFile(printedOrders);
+      refreshOrders();
+      alert("Waybills assigned and shipping file downloaded. Mark the orders as dispatched once the courier collects them.");
     } catch (err: any) {
-      alert("Dispatch failed: " + err.message);
+      alert("Waybill printing failed: " + err.message);
     } finally {
-      setIsDispatching(false);
+      setIsWorking(false);
+    }
+  };
+
+  // STEP 3: MARK DISPATCHED - waybill_printed -> dispatched, queues the customer's tracking message
+  const handleBulkMarkDispatched = async () => {
+    if (selectedPrinted.length === 0) return;
+    if (!confirm(`Mark ${selectedPrinted.length} orders as dispatched? Customers' tracking messages will be queued.`)) return;
+
+    setIsWorking(true);
+    try {
+      await fetchWithAuth(`/orders/bulk-mark-dispatched`, {
+        method: "POST",
+        body: JSON.stringify({ order_ids: selectedPrinted.map((o) => o.id) }),
+      });
+      refreshOrders();
+      mutate((key: unknown) => typeof key === "string" && key.startsWith("/messages"));
+    } catch (err: any) {
+      alert("Could not mark as dispatched: " + err.message);
+    } finally {
+      setIsWorking(false);
     }
   };
 
@@ -226,6 +265,7 @@ export default function OrdersPage() {
     switch (status) {
       case "pending": return "bg-amber-50 text-amber-700 border-amber-200";
       case "confirmed": return "bg-blue-50 text-blue-700 border-blue-200";
+      case "waybill_printed": return "bg-violet-50 text-violet-700 border-violet-200";
       case "dispatched": return "bg-indigo-50 text-indigo-700 border-indigo-200";
       case "delivered": return "bg-emerald-50 text-emerald-700 border-emerald-200";
       case "cancelled": return "bg-rose-50 text-rose-700 border-rose-200";
@@ -279,7 +319,7 @@ export default function OrdersPage() {
               onClick={() => {
                 setSelectedStatus(tab.value);
                 setPage(1);
-                setSelectedOrderIds([]); // Clear selection when switching tabs
+                setSelectedOrders({}); // Clear selection when switching tabs
               }}
               className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
                 selectedStatus === tab.value
@@ -293,15 +333,36 @@ export default function OrdersPage() {
         </div>
 
         <div className="flex items-center gap-3 w-full md:w-auto">
-          {selectedOrderIds.length > 0 && (
+          {selectedConfirmed.length > 0 && (
             <button
-              onClick={handleBulkDispatch}
-              disabled={isDispatching}
-              className="inline-flex items-center space-x-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
+              onClick={handleBulkWaybill}
+              disabled={isWorking}
+              className="inline-flex items-center space-x-2 bg-violet-600 hover:bg-violet-700 text-white px-4 py-2 rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
             >
-              {isDispatching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              <span>Dispatch {selectedOrderIds.length} Orders</span>
+              {isWorking ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
+              <span>Print Waybills ({selectedConfirmed.length})</span>
             </button>
+          )}
+
+          {selectedPrinted.length > 0 && (
+            <>
+              <button
+                onClick={() => downloadWaybillFile(selectedPrinted)}
+                disabled={isWorking}
+                className="inline-flex items-center space-x-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+              >
+                <Download className="h-4 w-4" />
+                <span>Waybill File</span>
+              </button>
+              <button
+                onClick={handleBulkMarkDispatched}
+                disabled={isWorking}
+                className="inline-flex items-center space-x-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg text-sm font-semibold transition-colors disabled:opacity-50"
+              >
+                {isWorking ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                <span>Mark {selectedPrinted.length} Dispatched</span>
+              </button>
+            </>
           )}
 
           <div className="relative w-full md:w-72">
@@ -344,7 +405,7 @@ export default function OrdersPage() {
                       type="checkbox" 
                       checked={allVisibleSelected}
                       onChange={handleSelectAll}
-                      disabled={visibleConfirmedIds.length === 0}
+                      disabled={visibleSelectable.length === 0}
                       className="w-4 h-4 text-amber-600 rounded border-slate-300 focus:ring-amber-500 cursor-pointer disabled:opacity-50"
                     />
                   </th>
@@ -358,8 +419,8 @@ export default function OrdersPage() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {data.data.map((order: Order) => {
-                  const isSelectable = order.status === "confirmed";
-                  const isSelected = selectedOrderIds.includes(order.id);
+                  const isSelectable = isSelectableStatus(order.status);
+                  const isSelected = !!selectedOrders[order.id];
                   
                   return (
                     <tr key={order.id} className={`transition-colors ${isSelected ? "bg-amber-50/50" : "hover:bg-slate-50/50"}`}>
@@ -368,7 +429,7 @@ export default function OrdersPage() {
                           <input 
                             type="checkbox" 
                             checked={isSelected}
-                            onChange={() => toggleOrderSelection(order.id)}
+                            onChange={() => toggleOrderSelection(order)}
                             className="w-4 h-4 text-amber-600 rounded border-slate-300 focus:ring-amber-500 cursor-pointer"
                           />
                         ) : (
@@ -379,6 +440,17 @@ export default function OrdersPage() {
                         <div className="font-mono text-xs font-bold text-slate-900 mb-0.5">
                           {order.order_number}
                         </div>
+                        {order.customer_order_seq ? (
+                          <span
+                            className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded mb-0.5 border ${
+                              order.customer_order_seq === 1
+                                ? "bg-emerald-50 text-emerald-700 border-emerald-100"
+                                : "bg-slate-50 text-slate-600 border-slate-200"
+                            }`}
+                          >
+                            {ordinal(order.customer_order_seq)} order
+                          </span>
+                        ) : null}
                         <div className="text-xs font-medium text-slate-500">
                           {formatToColomboTime(order.created_at, false)}
                         </div>
@@ -387,7 +459,8 @@ export default function OrdersPage() {
                         </div>
                       </td>
                       <td className="px-6 py-4">
-                        <div className="font-semibold text-slate-900">{order.customer_phone}</div>
+                        {order.customer_name && <div className="font-semibold text-slate-900">{order.customer_name}</div>}
+                        <div className={order.customer_name ? "text-xs text-slate-500 font-mono" : "font-semibold text-slate-900"}>{order.customer_phone}</div>
                         {order.discount_code && (
                           <span className="inline-flex items-center text-xs text-amber-600 font-medium bg-amber-50 px-1.5 py-0.5 rounded mt-1 mr-1">
                             Code: {order.discount_code}
@@ -413,7 +486,7 @@ export default function OrdersPage() {
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">
                         <span className={`inline-flex px-2 py-1 rounded-full text-xs font-semibold border ${getStatusStyle(order.status)}`}>
-                          {order.status}
+                          {order.status.replace(/_/g, " ")}
                         </span>
                       </td>
                       <td className="px-6 py-4 text-right whitespace-nowrap">
@@ -427,6 +500,14 @@ export default function OrdersPage() {
                                 className="text-xs text-blue-600 hover:bg-blue-50 px-2 py-1 rounded border border-blue-200 font-medium"
                               >
                                 Confirm
+                              </button>
+                            )}
+                            {order.status === "waybill_printed" && (
+                              <button
+                                onClick={() => handleStatusChange(order.id, "dispatched")}
+                                className="text-xs text-violet-700 hover:bg-violet-50 px-2 py-1 rounded border border-violet-200 font-semibold"
+                              >
+                                Mark Dispatched
                               </button>
                             )}
                             {order.status === "dispatched" && (

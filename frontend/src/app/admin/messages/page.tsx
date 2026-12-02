@@ -48,7 +48,15 @@ export default function MessagesPage() {
     }
   };
 
-  const handleMarkAsSent = async (messageId: string) => {
+  const handleMarkAsSent = async (message: Message) => {
+    const messageId = message.id;
+    if (
+      message.send_by &&
+      new Date(message.send_by) > new Date() &&
+      !confirm(`This message is scheduled for ${formatToColomboTime(message.send_by, true)}. Mark it as sent now anyway?`)
+    ) {
+      return;
+    }
     setUpdatingId(messageId);
     try {
       await fetchWithAuth(`/messages/${messageId}/sent`, {
@@ -74,8 +82,9 @@ export default function MessagesPage() {
       );
     }
 
-    const todayDateStr = new Date().toISOString().split("T")[0];
-    const sendByDateStr = msg.send_by ? msg.send_by.split("T")[0] : "";
+    // Compare calendar days in Colombo time (not UTC) so "Today" matches what the admin sees
+    const todayDateStr = formatToColomboTime(new Date(), false);
+    const sendByDateStr = msg.send_by ? formatToColomboTime(msg.send_by, false) : "";
     
     if (sendByDateStr === todayDateStr) {
       return (
@@ -175,7 +184,7 @@ export default function MessagesPage() {
                     <span className="font-semibold text-slate-900">{msg.to_name || "Unknown"}</span>
                     <span className="text-slate-400 font-mono">({msg.to_phone})</span>
                     <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold border uppercase tracking-wider ${getMessageTypeBadge(msg.type)}`}>
-                      {msg.type.replace("_", " ")}
+                      {msg.type.replace(/_/g, " ")}
                     </span>
                     {getUrgencyDisplay(msg)}
                   </div>
@@ -216,7 +225,7 @@ export default function MessagesPage() {
 
                   {!msg.sent_at && (
                     <button
-                      onClick={() => handleMarkAsSent(msg.id)}
+                      onClick={() => handleMarkAsSent(msg)}
                       disabled={updatingId === msg.id}
                       className="flex-1 md:flex-initial flex items-center justify-center space-x-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-2 rounded-lg transition-colors disabled:opacity-50"
                     >

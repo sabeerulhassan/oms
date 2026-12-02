@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { fetchWithAuth } from "../../../../lib/api";
 import { Loader2, Check, AlertTriangle, Search, User, UserPlus, X } from "lucide-react";
+import { ordinal } from "../../../../utils/format";
 
 type Customer = {
   phone: string;
@@ -50,6 +51,8 @@ export default function NewOrderPage() {
   const [verifiedReferrerAddress, setVerifiedReferrerAddress] = useState<string | null>(null);
   const [isFraudSuspended, setIsFraudSuspended] = useState(false);
   const [applyFirstTime, setApplyFirstTime] = useState(true);
+  const [applyLoyalty, setApplyLoyalty] = useState(true);
+  const [nextOrderNumber, setNextOrderNumber] = useState<number | null>(null);
 
   useEffect(() => {
     if (searchQuery.trim().length < 2) {
@@ -72,6 +75,21 @@ export default function NewOrderPage() {
     return () => clearTimeout(delayDebounce);
   }, [searchQuery]);
 
+  // "This will be their Nth order" (cancelled orders don't count)
+  useEffect(() => {
+    setNextOrderNumber(null);
+    if (!selectedCustomer) return;
+    let cancelled = false;
+    fetchWithAuth(`/customers/${selectedCustomer.phone}`)
+      .then((c) => {
+        if (cancelled) return;
+        const count = (c.orders || []).filter((o: any) => o.status !== "cancelled").length;
+        setNextOrderNumber(count + 1);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [selectedCustomer]);
+
   useEffect(() => {
     setValidationMessage(null);
     setValidationError(null);
@@ -88,9 +106,11 @@ export default function NewOrderPage() {
             method: "POST",
             body: JSON.stringify({
               customer_phone: selectedCustomer.phone,
+              customer_address: selectedCustomer.address || undefined,
               discount_code: "",
               total_amount: totalAmount !== "" ? Number(totalAmount) : 0,
-              apply_first_time: applyFirstTime
+              apply_first_time: applyFirstTime,
+              apply_loyalty: applyLoyalty
             }),
           });
 
@@ -109,7 +129,7 @@ export default function NewOrderPage() {
 
       checkAutoCreditAndFirstTime();
     }
-  }, [selectedCustomer, totalAmount, applyFirstTime]);
+  }, [selectedCustomer, totalAmount, applyFirstTime, applyLoyalty]);
 
   const handleQuickRegisterSubmit = async (e: React.MouseEvent) => {
     e.preventDefault();
@@ -169,9 +189,11 @@ export default function NewOrderPage() {
         method: "POST",
         body: JSON.stringify({
           customer_phone: selectedCustomer.phone,
+          customer_address: selectedCustomer.address || undefined,
           discount_code: discountCode,
           total_amount: totalAmount !== "" ? Number(totalAmount) : 0,
-          apply_first_time: applyFirstTime
+          apply_first_time: applyFirstTime,
+          apply_loyalty: applyLoyalty
         }),
       });
 
@@ -214,6 +236,7 @@ export default function NewOrderPage() {
           discount_code: confirmedCode || null,
           notes: notes || null,
           apply_first_time: applyFirstTime,
+          apply_loyalty: applyLoyalty,
           status: "confirmed" // <-- Added to enforce default confirmed status in direct OMS creations
         }),
       });
@@ -422,6 +445,11 @@ export default function NewOrderPage() {
                 <div>
                   <div className="font-bold text-slate-900">{selectedCustomer.name}</div>
                   <div className="text-xs font-mono text-slate-500 mt-0.5">{selectedCustomer.phone}</div>
+                  {nextOrderNumber !== null && (
+                    <span className="inline-block mt-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-100 px-1.5 py-0.5 rounded">
+                      This will be their {ordinal(nextOrderNumber)} order
+                    </span>
+                  )}
                   {(selectedCustomer.address || selectedCustomer.city) && (
                     <div className="text-xs text-slate-500 mt-2 bg-white px-2.5 py-1.5 rounded border border-slate-200">
                       <span className="font-semibold block text-[10px] uppercase text-slate-400 mb-0.5">Delivery Address</span>
@@ -536,6 +564,19 @@ export default function NewOrderPage() {
               />
               <label htmlFor="applyFirstTime" className="text-xs font-bold text-slate-700 cursor-pointer select-none">
                 Apply Auto 12% First-Time Buyer Discount (If eligible)
+              </label>
+            </div>
+
+            <div className="flex items-center space-x-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
+              <input
+                type="checkbox"
+                id="applyLoyalty"
+                checked={applyLoyalty}
+                onChange={(e) => setApplyLoyalty(e.target.checked)}
+                className="h-4 w-4 text-amber-600 focus:ring-amber-500 border-slate-300 rounded cursor-pointer"
+              />
+              <label htmlFor="applyLoyalty" className="text-xs font-bold text-slate-700 cursor-pointer select-none">
+                Auto-apply customer&apos;s own loyalty discount (untick to keep it for sharing with a friend)
               </label>
             </div>
 

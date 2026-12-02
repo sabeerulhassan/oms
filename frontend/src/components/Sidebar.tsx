@@ -24,7 +24,8 @@ export default function Sidebar() {
     { refreshInterval: 15000 }
   );
 
-  const pendingCount = messagesData?.meta?.total || 0;
+  // Badge counts only messages that are due now (scheduled future reminders are listed but not counted)
+  const pendingCount = messagesData?.meta?.due_count ?? messagesData?.meta?.total ?? 0;
 
   const menuItems = [
     { name: "Dashboard", href: "/admin/dashboard", icon: Home },
