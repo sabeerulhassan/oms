@@ -4,7 +4,6 @@ import React, { useState } from "react";
 import useSWR, { mutate } from "swr";
 import { fetchWithAuth } from "@/lib/api";
 import { formatToColomboTime } from "@/utils/timezone";
-import { ordinal } from "@/utils/format";
 import { 
   Search, Loader2, ChevronRight, X, Phone, User, 
   Send, CheckSquare, Calendar, ShoppingBag, Award, Heart,
@@ -477,11 +476,6 @@ export default function CustomersPage() {
                           <div key={order.id} className="p-3 border border-slate-100 rounded-lg text-xs flex justify-between items-center hover:bg-slate-50/50">
                             <div>
                               <div className="font-semibold text-slate-800">
-                                {order.customer_order_seq ? (
-                                  <span className="mr-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-100 px-1.5 py-0.5 rounded">
-                                    {ordinal(order.customer_order_seq)} order
-                                  </span>
-                                ) : null}
                                 {order.summary}
                               </div>
                               <div className="text-slate-400 mt-1">{formatToColomboTime(order.created_at, false)}</div>

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { pool, query } from "../config/database";
 import { getCurrentAmount, getTierSchedule } from "../utils/loyalty";
+import { ORDER_SEQ_SQL, formatOrderWithSeq } from "../utils/orderSummary";
 import { normalizePhone } from "../utils/phone";
 
 // POST /customers
@@ -98,13 +99,7 @@ export const getCustomerByPhone = async (req: Request, res: Response) => {
     // Fetch nested relations in parallel
     const [ordersResult, loyaltyResult, referralsResult] = await Promise.all([
       query(
-        `SELECT o.*,
-           CASE WHEN o.status = 'cancelled' THEN NULL ELSE (
-             SELECT count(*)::int FROM orders o2
-             WHERE o2.customer_phone = o.customer_phone
-               AND o2.status <> 'cancelled'
-               AND (o2.created_at, o2.id) <= (o.created_at, o.id)
-           ) END AS customer_order_seq
+        `SELECT o.*, ${ORDER_SEQ_SQL}
          FROM orders o WHERE o.customer_phone = $1 ORDER BY o.created_at DESC`,
         [normalizedPhone]
       ),
@@ -113,7 +108,7 @@ export const getCustomerByPhone = async (req: Request, res: Response) => {
     ]);
 
     // Attach nested data
-    customer.orders = ordersResult.rows;
+    customer.orders = ordersResult.rows.map(formatOrderWithSeq);
     const now = new Date();
     customer.loyalty_codes = loyaltyResult.rows.map((row: any) => ({
       ...row,

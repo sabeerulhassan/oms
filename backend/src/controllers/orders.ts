@@ -12,6 +12,7 @@ import {
   releaseLoyaltyCode,
   resolveLoyaltyCandidate,
 } from "../utils/loyalty";
+import { ORDER_SEQ_SQL, formatOrderWithSeq } from "../utils/orderSummary";
 
 // POST /orders
 export const createOrder = async (req: Request, res: Response) => {
@@ -271,8 +272,17 @@ export const createOrder = async (req: Request, res: Response) => {
       );
     }
 
+    const seqRes = await client.query(
+      `SELECT ${ORDER_SEQ_SQL} FROM orders o WHERE o.id = $1`,
+      [newOrder.id]
+    );
+    const createdWithSeq = formatOrderWithSeq({
+      ...newOrder,
+      customer_order_seq: seqRes.rows[0]?.customer_order_seq ?? null,
+    });
+
     await client.query("COMMIT");
-    return res.status(201).json(newOrder);
+    return res.status(201).json(createdWithSeq);
   } catch (error: any) {
     await client.query("ROLLBACK");
     console.error(error);
@@ -313,12 +323,7 @@ export const getOrders = async (req: Request, res: Response) => {
 
     const dataQuery = `
       SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city,
-        CASE WHEN o.status = 'cancelled' THEN NULL ELSE (
-          SELECT count(*)::int FROM orders o2
-          WHERE o2.customer_phone = o.customer_phone
-            AND o2.status <> 'cancelled'
-            AND (o2.created_at, o2.id) <= (o.created_at, o.id)
-        ) END AS customer_order_seq
+        ${ORDER_SEQ_SQL}
       FROM orders o
       LEFT JOIN customers c ON o.customer_phone = c.phone
       ${whereString} 
@@ -338,7 +343,7 @@ export const getOrders = async (req: Request, res: Response) => {
     ]);
 
     return res.status(200).json({
-      data: dataResult.rows,
+      data: dataResult.rows.map(formatOrderWithSeq),
       meta: { total: parseInt(countResult.rows[0].count), page, limit },
     });
   } catch (error) {
@@ -404,8 +409,11 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
 
     await client.query("COMMIT");
     
-    const updatedOrder = await query(`SELECT * FROM orders WHERE id = $1`, [orderId]);
-    return res.status(200).json(updatedOrder.rows[0]);
+    const updatedOrder = await query(
+      `SELECT o.*, ${ORDER_SEQ_SQL} FROM orders o WHERE o.id = $1`,
+      [orderId]
+    );
+    return res.status(200).json(formatOrderWithSeq(updatedOrder.rows[0]));
     
   } catch (error: any) {
     await client.query("ROLLBACK");
@@ -681,7 +689,8 @@ export const bulkWaybillOrders = async (req: Request, res: Response) => {
     }
 
     const finalDataRes = await client.query(
-      `SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city 
+      `SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city,
+         ${ORDER_SEQ_SQL}
        FROM orders o
        LEFT JOIN customers c ON o.customer_phone = c.phone
        WHERE o.id = ANY($1)
@@ -690,7 +699,7 @@ export const bulkWaybillOrders = async (req: Request, res: Response) => {
     );
 
     await client.query("COMMIT");
-    return res.status(200).json(finalDataRes.rows);
+    return res.status(200).json(finalDataRes.rows.map(formatOrderWithSeq));
 
   } catch (error: any) {
     await client.query("ROLLBACK");
@@ -743,7 +752,8 @@ export const bulkMarkDispatched = async (req: Request, res: Response) => {
     }
 
     const finalDataRes = await client.query(
-      `SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city 
+      `SELECT o.*, c.name as customer_name, c.address as customer_address, c.city as customer_city,
+         ${ORDER_SEQ_SQL}
        FROM orders o
        LEFT JOIN customers c ON o.customer_phone = c.phone
        WHERE o.id = ANY($1)`,
@@ -751,7 +761,7 @@ export const bulkMarkDispatched = async (req: Request, res: Response) => {
     );
 
     await client.query("COMMIT");
-    return res.status(200).json(finalDataRes.rows);
+    return res.status(200).json(finalDataRes.rows.map(formatOrderWithSeq));
 
   } catch (error: any) {
     await client.query("ROLLBACK");

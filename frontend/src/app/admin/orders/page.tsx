@@ -6,7 +6,6 @@ import Link from "next/link";
 import * as XLSX from "xlsx";
 import { fetchWithAuth } from "@/lib/api";
 import { formatToColomboTime } from "../../../utils/timezone";
-import { ordinal } from "../../../utils/format";
 import { Search, Loader2, Upload, Send, Package, Printer, Download } from "lucide-react";
 
 type Order = {
@@ -46,6 +45,14 @@ const STATUS_TABS = [
   { label: "Delivered", value: "delivered" },
   { label: "Cancelled", value: "cancelled" },
 ];
+
+const formatExcelPackageDescription = (summary?: string | null) =>
+  (summary || "")
+    .replace(/\bpeanut\s+butter\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+,/g, ",")
+    .replace(/^\s*-\s*/, "")
+    .trim();
 
 export default function OrdersPage() {
   const [selectedStatus, setSelectedStatus] = useState("");
@@ -182,7 +189,7 @@ export default function OrdersPage() {
       excelData.push([
         order.tracking_number || "",
         order.order_number, 
-        order.summary || "",
+        formatExcelPackageDescription(order.summary),
         cName,
         cAddr,
         cCity,
@@ -440,17 +447,6 @@ export default function OrdersPage() {
                         <div className="font-mono text-xs font-bold text-slate-900 mb-0.5">
                           {order.order_number}
                         </div>
-                        {order.customer_order_seq ? (
-                          <span
-                            className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded mb-0.5 border ${
-                              order.customer_order_seq === 1
-                                ? "bg-emerald-50 text-emerald-700 border-emerald-100"
-                                : "bg-slate-50 text-slate-600 border-slate-200"
-                            }`}
-                          >
-                            {ordinal(order.customer_order_seq)} order
-                          </span>
-                        ) : null}
                         <div className="text-xs font-medium text-slate-500">
                           {formatToColomboTime(order.created_at, false)}
                         </div>
@@ -472,7 +468,7 @@ export default function OrdersPage() {
                           </span>
                         )}
                       </td>
-                      <td className="px-6 py-4 max-w-xs truncate">
+                      <td className="px-6 py-4 max-w-xs break-words">
                         <div className="font-medium text-slate-800">{order.summary}</div>
                         {order.notes && <div className="text-xs text-slate-400 mt-1 italic">Note: {order.notes}</div>}
                       </td>
